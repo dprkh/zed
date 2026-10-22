@@ -56,7 +56,7 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 
     multi_workspace.read_with(cx, |mw, cx| {
-        assert!(mw.multi_workspace_enabled(cx));
+        assert!(mw.workspace_sidebar_enabled(cx));
     });
 
     multi_workspace.update_in(cx, |mw, _window, cx| {
@@ -75,8 +75,8 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
             "Sidebar should be closed when disable_ai is true"
         );
         assert!(
-            !mw.multi_workspace_enabled(cx),
-            "Multi-workspace should be disabled when disable_ai is true"
+            !mw.workspace_sidebar_enabled(cx),
+            "The workspace sidebar should be disabled when disable_ai is true"
         );
     });
 
@@ -97,8 +97,8 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
 
     multi_workspace.read_with(cx, |mw, cx| {
         assert!(
-            mw.multi_workspace_enabled(cx),
-            "Multi-workspace should be enabled after re-enabling AI"
+            mw.workspace_sidebar_enabled(cx),
+            "The workspace sidebar should be enabled after re-enabling AI"
         );
         assert!(
             !mw.sidebar_open(),
@@ -118,7 +118,7 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-async fn test_multi_workspace_collapses_when_agent_is_disabled(cx: &mut TestAppContext) {
+async fn test_project_tabs_survive_when_ai_is_disabled(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
@@ -135,7 +135,7 @@ async fn test_multi_workspace_collapses_when_agent_is_disabled(cx: &mut TestAppC
     cx.run_until_parked();
 
     multi_workspace.read_with(cx, |multi_workspace, cx| {
-        assert!(multi_workspace.multi_workspace_enabled(cx));
+        assert!(multi_workspace.workspace_sidebar_enabled(cx));
         assert_eq!(multi_workspace.workspaces().count(), 2);
     });
 
@@ -147,10 +147,162 @@ async fn test_multi_workspace_collapses_when_agent_is_disabled(cx: &mut TestAppC
     cx.run_until_parked();
 
     multi_workspace.read_with(cx, |multi_workspace, cx| {
-        assert!(!multi_workspace.multi_workspace_enabled(cx));
+        assert!(!multi_workspace.workspace_sidebar_enabled(cx));
         assert!(!multi_workspace.sidebar_open());
-        assert_eq!(multi_workspace.workspaces().count(), 1);
-        assert!(multi_workspace.project_group_keys().is_empty());
+        assert_eq!(multi_workspace.workspaces().count(), 2);
+        assert_eq!(multi_workspace.open_project_groups(cx).len(), 2);
+    });
+
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.cycle_project(true, window, cx)
+    });
+    multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_ne!(multi_workspace.workspace(), &workspace)
+    });
+    cx.update(|_, cx| {
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx);
+    });
+    cx.run_until_parked();
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.cycle_project(false, window, cx)
+    });
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(multi_workspace.workspace(), &workspace);
+        assert_eq!(multi_workspace.open_project_groups(cx).len(), 2);
+    });
+}
+
+#[gpui::test]
+async fn test_project_tabs_open_directory_with_ai_disabled(cx: &mut TestAppContext) {
+    init_test(cx);
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    fs.insert_tree(path!("/project_a"), json!({ "file.txt": "" }))
+        .await;
+    fs.insert_tree(path!("/project_b"), json!({ "file.txt": "" }))
+        .await;
+    cx.update(|cx| {
+        DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx);
+    });
+    let project = Project::test(app_state.fs.clone(), [path!("/project_a").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.update(|cx| {
+        open_paths(
+            &[PathBuf::from(path!("/project_b"))],
+            app_state,
+            OpenOptions::default(),
+            cx,
+        )
+    })
+    .await
+    .expect("opening a project should succeed with AI disabled");
+    window
+        .read_with(cx, |multi_workspace, cx| {
+            assert!(!multi_workspace.sidebar_open());
+            assert_eq!(multi_workspace.open_project_groups(cx).len(), 2);
+        })
+        .expect("window should remain open");
+}
+
+#[gpui::test]
+async fn test_project_tabs_reorder_without_switching(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/projects", json!({ "a": {}, "b": {}, "c": {} }))
+        .await;
+    let mut projects = Vec::new();
+    for name in ["a", "b", "c"] {
+        let path = PathBuf::from(format!("/projects/{name}"));
+        projects.push(Project::test(fs.clone(), [path.as_path()], cx).await);
+    }
+    let (multi_workspace, cx) = setup_multi_workspace(&projects, cx);
+    let (keys, active_workspace) = multi_workspace.read_with(cx, |multi_workspace, _| {
+        (
+            multi_workspace.project_group_keys(),
+            multi_workspace.workspace().clone(),
+        )
+    });
+    let [first, second, third] = keys.as_slice() else {
+        panic!("expected three project groups");
+    };
+    multi_workspace.update(cx, |multi_workspace, cx| {
+        multi_workspace.reorder_project_group(third, first, cx)
+    });
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            multi_workspace.project_group_keys(),
+            [third.clone(), first.clone(), second.clone()]
+        );
+        assert_eq!(multi_workspace.workspace(), &active_workspace);
+        assert_eq!(multi_workspace.open_project_groups(cx).len(), 3);
+    });
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.cycle_project(true, window, cx)
+    });
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            multi_workspace.workspace().read(cx).project_group_key(cx),
+            *second
+        );
+    });
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.cycle_project(true, window, cx)
+    });
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(
+            multi_workspace.workspace().read(cx).project_group_key(cx),
+            *third
+        );
+    });
+    multi_workspace
+        .update(cx, |multi_workspace, cx| {
+            multi_workspace.flush_serialization(cx)
+        })
+        .await;
+    let state = cx.update(|window, cx| {
+        crate::persistence::read_multi_workspace_state(window.window_handle().window_id(), cx)
+    });
+    let restored_keys: Vec<ProjectGroupKey> =
+        state.project_groups.into_iter().map(Into::into).collect();
+    assert_eq!(
+        restored_keys,
+        [third.clone(), first.clone(), second.clone()]
+    );
+}
+
+#[gpui::test]
+async fn test_project_tab_close_cancellation_keeps_group(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+    let project = Project::test(fs, [std::path::Path::new("/project")], cx).await;
+    let (multi_workspace, cx) = setup_multi_workspace(&[project], cx);
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let key = workspace.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+    workspace.update_in(cx, |workspace, window, cx| {
+        let item = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+        workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+    });
+    let close = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.remove_project_group(&key, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    multi_workspace.read_with(cx, |multi_workspace, _| {
+        assert_eq!(
+            multi_workspace.project_group_keys().as_slice(),
+            std::slice::from_ref(&key)
+        );
+    });
+    cx.simulate_prompt_answer("Cancel");
+    assert!(!close.await.expect("closing a project should not fail"));
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        assert_eq!(multi_workspace.workspace(), &workspace);
+        assert_eq!(multi_workspace.project_group_keys(), [key]);
+        assert_eq!(multi_workspace.open_project_groups(cx).len(), 1);
     });
 }
 

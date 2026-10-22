@@ -134,7 +134,8 @@ Other entities can then register a callback to handle these events by doing `cx.
 
 ## Build guidelines
 
-- Use `./script/clippy` instead of `cargo clippy`
+- Use `./script/fork-cargo` for Cargo builds, checks, and tests instead of calling `cargo` directly. It limits build cache disk use by disabling incremental compilation and matching debug settings for build dependencies.
+- Run Clippy with `CARGO=./script/fork-cargo ./script/clippy` instead of `cargo clippy`.
 
 # Pull request hygiene
 

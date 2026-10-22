@@ -3,8 +3,8 @@ use fs::Fs;
 
 use gpui::{
     AnyView, App, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowId, actions, deferred, px,
+    ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity,
+    WeakFocusHandle, Window, WindowId, actions, deferred, px,
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project};
@@ -41,13 +41,13 @@ actions!(
         CloseWorkspaceSidebar,
         /// Moves focus to or from the workspace sidebar without closing it.
         FocusWorkspaceSidebar,
-        /// Activates the next project in the sidebar.
+        /// Activates the next project tab.
         NextProject,
-        /// Activates the previous project in the sidebar.
+        /// Activates the previous project tab.
         PreviousProject,
-        /// Moves the active project up in the sidebar.
+        /// Moves the active project one position earlier.
         MoveProjectUp,
-        /// Moves the active project down in the sidebar.
+        /// Moves the active project one position later.
         MoveProjectDown,
         /// Activates the next thread in sidebar order.
         NextThread,
@@ -300,6 +300,7 @@ struct HeldWorkspace {
     workspace: Entity<Workspace>,
     pinned: bool,
     activated_at: Option<u64>,
+    last_focus: Option<WeakFocusHandle>,
 }
 
 pub struct MultiWorkspace {
@@ -320,6 +321,7 @@ pub struct MultiWorkspace {
     _serialize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     previous_focus_handle: Option<FocusHandle>,
+    project_tabs_focus_handle: FocusHandle,
 }
 
 impl EventEmitter<MultiWorkspaceEvent> for MultiWorkspace {}
@@ -333,7 +335,7 @@ impl MultiWorkspace {
 
     pub fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
         SidebarRenderState {
-            open: self.sidebar_open() && self.multi_workspace_enabled(cx),
+            open: self.sidebar_open() && self.workspace_sidebar_enabled(cx),
             side: self.sidebar_side(cx),
         }
     }
@@ -348,15 +350,15 @@ impl MultiWorkspace {
             }
         });
         let settings_subscription = cx.observe_global_in::<settings::SettingsStore>(window, {
-            let mut previous_multi_workspace_enabled = !DisableAiSettings::get_global(cx)
+            let mut previous_workspace_sidebar_enabled = !DisableAiSettings::get_global(cx)
                 .disable_ai
                 && AgentSettings::get_global(cx).enabled;
             move |this, window, cx| {
-                let multi_workspace_enabled = this.multi_workspace_enabled(cx);
-                if previous_multi_workspace_enabled && !multi_workspace_enabled {
-                    this.collapse_to_single_workspace(window, cx);
+                let workspace_sidebar_enabled = this.workspace_sidebar_enabled(cx);
+                if previous_workspace_sidebar_enabled && !workspace_sidebar_enabled {
+                    this.close_sidebar(window, cx);
                 }
-                previous_multi_workspace_enabled = multi_workspace_enabled;
+                previous_workspace_sidebar_enabled = workspace_sidebar_enabled;
             }
         });
         Self::subscribe_to_workspace(&workspace, window, cx);
@@ -371,6 +373,7 @@ impl MultiWorkspace {
                 workspace,
                 pinned: false,
                 activated_at: Some(0),
+                last_focus: None,
             }],
             project_groups: Vec::new(),
             active_workspace_id,
@@ -381,6 +384,7 @@ impl MultiWorkspace {
             _serialize_task: None,
             _subscriptions: vec![release_subscription, settings_subscription],
             previous_focus_handle: None,
+            project_tabs_focus_handle: cx.focus_handle(),
         }
     }
 
@@ -400,6 +404,10 @@ impl MultiWorkspace {
 
     pub fn sidebar(&self) -> Option<&dyn SidebarHandle> {
         self.sidebar.as_deref()
+    }
+
+    pub fn project_tabs_focus_handle(&self) -> &FocusHandle {
+        &self.project_tabs_focus_handle
     }
 
     pub fn set_sidebar_overlay(&mut self, overlay: Option<AnyView>, cx: &mut Context<Self>) {
@@ -423,12 +431,12 @@ impl MultiWorkspace {
             .map_or(false, |s| s.is_threads_list_view_active(cx))
     }
 
-    pub fn multi_workspace_enabled(&self, cx: &App) -> bool {
+    pub fn workspace_sidebar_enabled(&self, cx: &App) -> bool {
         !DisableAiSettings::get_global(cx).disable_ai && AgentSettings::get_global(cx).enabled
     }
 
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi_workspace_enabled(cx) {
+        if !self.workspace_sidebar_enabled(cx) {
             return;
         }
 
@@ -445,7 +453,7 @@ impl MultiWorkspace {
     }
 
     pub fn close_sidebar_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi_workspace_enabled(cx) {
+        if !self.workspace_sidebar_enabled(cx) {
             return;
         }
 
@@ -455,7 +463,7 @@ impl MultiWorkspace {
     }
 
     pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multi_workspace_enabled(cx) {
+        if !self.workspace_sidebar_enabled(cx) {
             return;
         }
 
@@ -754,6 +762,7 @@ impl MultiWorkspace {
             workspace,
             pinned: false,
             activated_at: None,
+            last_focus: None,
         });
         self.held.len() - 1
     }
@@ -857,6 +866,98 @@ impl MultiWorkspace {
             .collect()
     }
 
+    pub fn open_project_groups(&self, cx: &App) -> Vec<ProjectGroup> {
+        let mut groups: Vec<_> = self
+            .project_groups(cx)
+            .into_iter()
+            .filter(|group| !group.workspaces.is_empty())
+            .collect();
+        let active_workspace = self.workspace();
+        if !groups
+            .iter()
+            .any(|group| group.workspaces.contains(active_workspace))
+        {
+            let key = active_workspace.read(cx).project_group_key(cx);
+            if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+                group.workspaces.push(active_workspace.clone());
+            } else {
+                groups.insert(
+                    0,
+                    ProjectGroup {
+                        key,
+                        workspaces: vec![active_workspace.clone()],
+                        expanded: true,
+                    },
+                );
+            }
+        }
+        groups
+    }
+
+    pub fn activate_project_group(
+        &mut self,
+        key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.last_active_workspace_for_group(key, cx).or_else(|| {
+            self.workspaces_for_project_group(key, cx)
+                .into_iter()
+                .next()
+        });
+        if let Some(workspace) = workspace {
+            self.activate(workspace, None, window, cx);
+        }
+    }
+
+    pub fn cycle_project(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let groups = self.open_project_groups(cx);
+        let Some(index) = groups
+            .iter()
+            .position(|group| group.workspaces.contains(self.workspace()))
+        else {
+            return;
+        };
+        let next_index = if forward {
+            (index + 1) % groups.len()
+        } else {
+            index.checked_sub(1).unwrap_or(groups.len() - 1)
+        };
+        if let Some(group) = groups.get(next_index) {
+            self.activate_project_group(&group.key, window, cx);
+        }
+    }
+
+    pub fn reorder_project_group(
+        &mut self,
+        key: &ProjectGroupKey,
+        target_key: &ProjectGroupKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_index) = self
+            .project_groups
+            .iter()
+            .position(|group| group.key == *key)
+        else {
+            return;
+        };
+        let Some(target_index) = self
+            .project_groups
+            .iter()
+            .position(|group| group.key == *target_key)
+        else {
+            return;
+        };
+        if source_index == target_index {
+            return;
+        }
+        let group = self.project_groups.remove(source_index);
+        self.project_groups.insert(target_index, group);
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        self.serialize(cx);
+        cx.notify();
+    }
+
     pub fn last_active_workspace_for_group(
         &self,
         key: &ProjectGroupKey,
@@ -948,11 +1049,8 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
-        // The active workspace can remain unpinned while the sidebar is
-        // closed. Pin it first: this puts it in the removal set below, and
-        // stops `activate` from pinning it while switching to the
-        // replacement, which would recreate the project group row this
-        // function just deleted.
+        // Pin a transient active workspace so it participates in save prompts
+        // and is removed along with the rest of its project group.
         let active_workspace = self.workspace().clone();
         if active_workspace.read(cx).project_group_key(cx) == *group_key
             && !self.is_workspace_retained(&active_workspace)
@@ -964,11 +1062,24 @@ impl MultiWorkspace {
         let workspaces = self.workspaces_for_project_group(group_key, cx);
 
         let task = self.remove(workspaces, RemovalIntent::CloseProject, window, cx);
-
-        self.project_groups.retain(|group| group.key != *group_key);
-        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
-
-        task
+        let group_key = group_key.clone();
+        cx.spawn(async move |this, cx| {
+            let removed = task.await?;
+            this.update(cx, |this, cx| {
+                if !this.workspaces_for_project_group(&group_key, cx).is_empty() {
+                    return removed;
+                }
+                let group_count = this.project_groups.len();
+                this.project_groups.retain(|group| group.key != group_key);
+                let group_removed = this.project_groups.len() != group_count;
+                if group_removed {
+                    cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+                    this.serialize(cx);
+                    cx.notify();
+                }
+                removed || group_removed
+            })
+        })
     }
 
     /// Returns the nearest retained workspace outside the project group at
@@ -1289,9 +1400,8 @@ impl MultiWorkspace {
     }
 
     /// Adds a workspace to this window as persistent without changing which
-    /// workspace is active. Unlike `activate()`, this always inserts into the
-    /// persistent list regardless of sidebar state — it's used for system-
-    /// initiated additions like deserialization and worktree discovery.
+    /// workspace is active. Used for system-initiated additions like
+    /// deserialization and worktree discovery.
     pub fn add(&mut self, workspace: Entity<Workspace>, window: &Window, cx: &mut Context<Self>) {
         if self.is_workspace_retained(&workspace) {
             return;
@@ -1320,20 +1430,30 @@ impl MultiWorkspace {
         }
 
         let old_active_workspace = self.workspace().clone();
-        let old_active_was_retained = self.active_workspace_is_retained();
-        let should_retain_workspaces = self.multi_workspace_enabled(cx);
-
-        if should_retain_workspaces && !old_active_was_retained {
+        if let Some(focus_handle) = window.focused(cx) {
+            let workspace = old_active_workspace.read(cx);
+            let focus_in_workspace = workspace
+                .panes()
+                .iter()
+                .any(|pane| pane.focus_handle(cx).contains(&focus_handle, window))
+                || workspace
+                    .all_docks()
+                    .iter()
+                    .any(|dock| dock.focus_handle(cx).contains(&focus_handle, window));
+            if focus_in_workspace {
+                let displayed = self.displayed_index();
+                self.held[displayed].last_focus = Some(focus_handle.downgrade());
+            }
+        }
+        if !self.active_workspace_is_retained() {
             let key = old_active_workspace.read(cx).project_group_key(cx);
-            let index = self.hold(old_active_workspace.clone(), window, cx);
+            let index = self.hold(old_active_workspace, window, cx);
             self.pin(index, key, cx);
         }
 
         let displayed = self.hold(workspace.clone(), window, cx);
-        if should_retain_workspaces {
-            let key = workspace.read(cx).project_group_key(cx);
-            self.pin(displayed, key, cx);
-        }
+        let key = workspace.read(cx).project_group_key(cx);
+        self.pin(displayed, key, cx);
 
         // Publish the new active workspace before anyone reads the shared cell
         // to decide who owns the window chrome.
@@ -1346,10 +1466,6 @@ impl MultiWorkspace {
             .max()
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
-
-        if !should_retain_workspaces && !old_active_was_retained {
-            self.detach_workspace(&old_active_workspace, cx);
-        }
 
         // The platform window is shared across all workspaces in this window.
         // The previously-active workspace left the title and edited indicator
@@ -1376,27 +1492,6 @@ impl MultiWorkspace {
         let key = self.held[index].workspace.read(cx).project_group_key(cx);
         self.pin(index, key, cx);
         self.serialize(cx);
-        cx.notify();
-    }
-
-    /// Collapses to a single workspace, discarding all groups.
-    /// Used when multi-workspace is disabled by settings.
-    fn collapse_to_single_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar_open {
-            self.close_sidebar(window, cx);
-        }
-
-        let displayed_workspace = self.workspace().clone();
-        for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
-            if workspace != displayed_workspace {
-                self.detach_workspace(&workspace, cx);
-            }
-        }
-
-        for held in &mut self.held {
-            held.pinned = false;
-        }
-        self.project_groups.clear();
         cx.notify();
     }
 
@@ -1497,7 +1592,11 @@ impl MultiWorkspace {
     }
 
     pub fn focus_active_workspace(&self, window: &mut Window, cx: &mut App) {
-        let focus_handle = self.workspace().read(cx).fallback_focus_handle(window, cx);
+        let focus_handle = self.held[self.displayed_index()]
+            .last_focus
+            .as_ref()
+            .and_then(WeakFocusHandle::upgrade)
+            .unwrap_or_else(|| self.workspace().read(cx).fallback_focus_handle(window, cx));
         window.focus(&focus_handle, cx);
     }
 
@@ -1780,9 +1879,6 @@ impl MultiWorkspace {
         let original_active = self.workspace().clone();
         let group_key = original_active.read(cx).project_group_key(cx);
 
-        // Record the neighborhood of the project as the user sees it now:
-        // callers like `remove_project_group` delete the project row itself
-        // before the removal task runs.
         let group_index = self
             .project_groups
             .iter()
@@ -1915,91 +2011,71 @@ impl MultiWorkspace {
     pub fn open_project(
         &mut self,
         paths: Vec<PathBuf>,
-        open_mode: OpenMode,
+        _open_mode: OpenMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if self.multi_workspace_enabled(cx) {
-            let empty_workspace = if self
-                .workspace()
-                .read(cx)
-                .project()
-                .read(cx)
-                .visible_worktrees(cx)
-                .next()
-                .is_none()
-            {
-                Some(self.workspace().clone())
-            } else {
-                None
-            };
-
-            cx.spawn_in(window, async move |this, cx| {
-                if let Some(empty_workspace) = empty_workspace.as_ref() {
-                    let should_continue = empty_workspace
-                        .update_in(cx, |workspace, window, cx| {
-                            workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
-                        })?
-                        .await?;
-                    if !should_continue {
-                        return Ok(empty_workspace.clone());
-                    }
-                }
-
-                let create_task = this.update_in(cx, |this, window, cx| {
-                    this.find_or_create_local_workspace(
-                        PathList::new(&paths),
-                        None,
-                        None,
-                        OpenMode::Activate,
-                        None,
-                        window,
-                        cx,
-                    )
-                })?;
-                let new_workspace = create_task.await?;
-
-                if let Some(empty_workspace) = empty_workspace
-                    && empty_workspace != new_workspace
-                {
-                    this.update(cx, |this, cx| {
-                        if this.is_workspace_retained(&empty_workspace) {
-                            this.detach_workspace(&empty_workspace, cx);
-                        }
-                    })?;
-                }
-
-                Ok(new_workspace)
-            })
+        let empty_workspace = if self
+            .workspace()
+            .read(cx)
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .is_none()
+        {
+            Some(self.workspace().clone())
         } else {
-            let workspace = self.workspace().clone();
-            cx.spawn_in(window, async move |_this, cx| {
-                let should_continue = workspace
+            None
+        };
+
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(empty_workspace) = empty_workspace.as_ref() {
+                let should_continue = empty_workspace
                     .update_in(cx, |workspace, window, cx| {
-                        workspace.prepare_to_close(crate::CloseIntent::ReplaceWindow, window, cx)
+                        workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
                     })?
                     .await?;
-                if should_continue {
-                    workspace
-                        .update_in(cx, |workspace, window, cx| {
-                            workspace.open_workspace_for_paths(open_mode, paths, window, cx)
-                        })?
-                        .await
-                } else {
-                    Ok(workspace)
+                if !should_continue {
+                    return Ok(empty_workspace.clone());
                 }
-            })
-        }
+            }
+
+            let create_task = this.update_in(cx, |this, window, cx| {
+                this.find_or_create_local_workspace(
+                    PathList::new(&paths),
+                    None,
+                    None,
+                    OpenMode::Activate,
+                    None,
+                    window,
+                    cx,
+                )
+            })?;
+            let new_workspace = create_task.await?;
+
+            if let Some(empty_workspace) = empty_workspace
+                && empty_workspace != new_workspace
+            {
+                this.update(cx, |this, cx| {
+                    if this.is_workspace_retained(&empty_workspace) {
+                        this.detach_workspace(&empty_workspace, cx);
+                    }
+                })?;
+            }
+
+            Ok(new_workspace)
+        })
     }
 }
 
 impl Render for MultiWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let multi_workspace_enabled = self.multi_workspace_enabled(cx);
+        let workspace_sidebar_enabled = self.workspace_sidebar_enabled(cx);
         let sidebar_side = self.sidebar_side(cx);
         let sidebar_on_right = sidebar_side == SidebarSide::Right;
 
-        let sidebar: Option<AnyElement> = if multi_workspace_enabled && self.sidebar_open() {
+        let sidebar: Option<AnyElement> = if workspace_sidebar_enabled && self.sidebar_open() {
             self.sidebar.as_ref().map(|sidebar_handle| {
                 let weak = cx.weak_entity();
 
@@ -2079,7 +2155,27 @@ impl Render for MultiWorkspace {
                 .font(ui_font)
                 .text_color(text_color)
                 .on_action(cx.listener(Self::close_window))
-                .when(self.multi_workspace_enabled(cx), |this| {
+                .on_action(cx.listener(|this: &mut Self, _: &NextProject, window, cx| {
+                    this.cycle_project(true, window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this: &mut Self, _: &PreviousProject, window, cx| {
+                        this.cycle_project(false, window, cx);
+                    }),
+                )
+                .on_action(
+                    cx.listener(|this: &mut Self, _: &MoveProjectUp, _window, cx| {
+                        let key = this.project_group_key_for_workspace(this.workspace(), cx);
+                        this.move_project_group_up(&key, cx);
+                    }),
+                )
+                .on_action(
+                    cx.listener(|this: &mut Self, _: &MoveProjectDown, _window, cx| {
+                        let key = this.project_group_key_for_workspace(this.workspace(), cx);
+                        this.move_project_group_down(&key, cx);
+                    }),
+                )
+                .when(self.workspace_sidebar_enabled(cx), |this| {
                     this.on_action(cx.listener(
                         |this: &mut Self, _: &ToggleWorkspaceSidebar, window, cx| {
                             this.toggle_sidebar(window, cx);
@@ -2102,30 +2198,6 @@ impl Render for MultiWorkspace {
                             }
                         },
                     ))
-                    .on_action(cx.listener(|this: &mut Self, _: &NextProject, window, cx| {
-                        if let Some(sidebar) = &this.sidebar {
-                            sidebar.cycle_project(true, window, cx);
-                        }
-                    }))
-                    .on_action(
-                        cx.listener(|this: &mut Self, _: &PreviousProject, window, cx| {
-                            if let Some(sidebar) = &this.sidebar {
-                                sidebar.cycle_project(false, window, cx);
-                            }
-                        }),
-                    )
-                    .on_action(
-                        cx.listener(|this: &mut Self, _: &MoveProjectUp, _window, cx| {
-                            let key = this.project_group_key_for_workspace(this.workspace(), cx);
-                            this.move_project_group_up(&key, cx);
-                        }),
-                    )
-                    .on_action(
-                        cx.listener(|this: &mut Self, _: &MoveProjectDown, _window, cx| {
-                            let key = this.project_group_key_for_workspace(this.workspace(), cx);
-                            this.move_project_group_down(&key, cx);
-                        }),
-                    )
                     .on_action(cx.listener(|this: &mut Self, _: &NextThread, window, cx| {
                         if let Some(sidebar) = &this.sidebar {
                             sidebar.cycle_thread(true, window, cx);
@@ -2150,7 +2222,7 @@ impl Render for MultiWorkspace {
                     })
                 })
                 .when(
-                    self.sidebar_open() && self.multi_workspace_enabled(cx),
+                    self.sidebar_open() && self.workspace_sidebar_enabled(cx),
                     |this| {
                         this.on_drag_move(cx.listener(
                             move |this: &mut Self,

@@ -2,6 +2,7 @@ mod application_menu;
 pub mod collab;
 mod onboarding_banner;
 mod plan_chip;
+mod project_tabs;
 mod title_bar_settings;
 mod update_version;
 
@@ -214,6 +215,7 @@ pub struct TitleBar {
     client: Arc<Client>,
     workspace: WeakEntity<Workspace>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
+    project_tabs: Option<Entity<project_tabs::ProjectTabs>>,
     application_menu: Option<Entity<ApplicationMenu>>,
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
@@ -235,6 +237,13 @@ impl Render for TitleBar {
                     titlebar.set_multi_workspace(mw);
                 });
             }
+        }
+
+        if self.project_tabs.is_none()
+            && let Some(multi_workspace) = self.multi_workspace.as_ref().and_then(|mw| mw.upgrade())
+        {
+            self.project_tabs =
+                Some(cx.new(|cx| project_tabs::ProjectTabs::new(multi_workspace, cx)));
         }
 
         let title_bar_settings = *TitleBarSettings::get_global(cx);
@@ -410,7 +419,7 @@ impl Render for TitleBar {
                 .into_any_element(),
         );
 
-        if show_menus {
+        let title_bar = if show_menus {
             self.platform_titlebar.update(cx, |this, _| {
                 this.set_button_layout(button_layout);
                 this.set_children(
@@ -444,7 +453,11 @@ impl Render for TitleBar {
                 this.set_children(children);
             });
             self.platform_titlebar.clone().into_any_element()
-        }
+        };
+        v_flex()
+            .w_full()
+            .child(title_bar)
+            .children(self.project_tabs.clone())
     }
 }
 
@@ -527,6 +540,7 @@ impl TitleBar {
             application_menu,
             workspace: workspace.weak_handle(),
             multi_workspace,
+            project_tabs: None,
             project,
             user_store,
             client,

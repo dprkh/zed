@@ -1884,6 +1884,129 @@ mod tests {
     use settings::SettingsStore;
     use workspace::{MultiWorkspace, WorkspaceId};
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_project_tabs_keep_terminals_running_concurrently(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/projects", serde_json::json!({ "a": {}, "b": {} }))
+            .await;
+        let project_a = Project::test(fs.clone(), [std::path::Path::new("/projects/a")], cx).await;
+        let project_b = Project::test(fs, [std::path::Path::new("/projects/b")], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+        let mut terminals = Vec::new();
+        for (name, project) in [("a", None), ("b", Some(project_b))] {
+            let panel = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                if let Some(project) = project {
+                    multi_workspace.test_add_workspace(project, window, cx);
+                }
+                let workspace = multi_workspace.workspace().clone();
+                workspace.update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                })
+            });
+            for index in 0..2 {
+                let label = format!("project-{name}-{index}");
+                let terminal = panel
+                    .update_in(cx, |panel, window, cx| {
+                        panel.add_terminal_task(
+                            SpawnInTerminal {
+                                command: Some("/bin/sh".into()),
+                                args: vec![
+                                    "-c".into(),
+                                    format!("read value; printf '{label}:%s\\n' \"$value\""),
+                                ],
+                                cwd: Some(std::env::temp_dir()),
+                                shell: Shell::Program("/bin/sh".into()),
+                                ..SpawnInTerminal::default()
+                            },
+                            RevealStrategy::Never,
+                            window,
+                            cx,
+                        )
+                    })
+                    .await
+                    .expect("terminal task should start");
+                let process_id = terminal
+                    .read_with(cx, |terminal, _| terminal.pid())
+                    .expect("terminal should be retained by its project");
+                assert!(process_id.is_some());
+                terminals.push((terminal, process_id, label));
+            }
+        }
+
+        cx.update(|_, cx| {
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: true },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            let keys = multi_workspace.project_group_keys();
+            if let (Some(first), Some(last)) = (keys.first(), keys.last()) {
+                multi_workspace.reorder_project_group(first, last, cx);
+            }
+            for _ in 0..3 {
+                multi_workspace.cycle_project(true, window, cx);
+            }
+        });
+
+        let mut completions = Vec::new();
+        for (terminal, process_id, _) in &terminals {
+            completions.push(
+                terminal
+                    .update(cx, |terminal, cx| {
+                        assert_eq!(terminal.pid(), *process_id);
+                        assert_eq!(
+                            terminal.task().map(|task| task.status),
+                            Some(terminal::TaskStatus::Running)
+                        );
+                        let completion = terminal.wait_for_completed_task(cx);
+                        terminal.input(b"finished\n".to_vec());
+                        completion
+                    })
+                    .expect("hidden projects should retain their terminals"),
+            );
+        }
+        for status in join_all(completions).await {
+            assert!(status.is_some_and(|status| status.success()));
+        }
+        for (terminal, _, label) in &terminals {
+            let output = terminal
+                .update(cx, |terminal, _| terminal.get_content())
+                .expect("completed terminals should remain in their projects");
+            assert!(output.contains(&format!("{label}:finished")), "{output}");
+        }
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.open_project_groups(cx).len(), 2);
+            for workspace in multi_workspace.workspaces() {
+                let panel = workspace
+                    .read(cx)
+                    .panel::<TerminalPanel>(cx)
+                    .expect("each project should retain its terminal panel");
+                assert_eq!(panel.read(cx).active_pane.read(cx).items_len(), 2);
+            }
+        });
+        let key = workspace::ProjectGroupKey::new(None, workspace::PathList::new(&["/projects/a"]));
+        assert!(
+            multi_workspace
+                .update_in(cx, |multi_workspace, window, cx| {
+                    multi_workspace.remove_project_group(&key, window, cx)
+                })
+                .await
+                .expect("project should close")
+        );
+        cx.run_until_parked();
+        for (index, (terminal, _, _)) in terminals.iter().enumerate() {
+            assert_eq!(terminal.upgrade().is_some(), index >= 2);
+        }
+    }
+
     #[test]
     fn test_prepare_empty_task() {
         let input = SpawnInTerminal::default();
