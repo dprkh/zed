@@ -152,18 +152,20 @@ pub fn init(cx: &mut App) {
         },
         cx,
     );
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
+    let shortcut = |mac, other| {
+        if cx.platform_info().is_mac() {
+            mac
+        } else {
+            other
+        }
     };
     cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-+"), ZoomIn, Some("PdfViewer")),
-        KeyBinding::new(&format!("{modifier}-="), ZoomIn, Some("PdfViewer")),
-        KeyBinding::new(&format!("{modifier}--"), ZoomOut, Some("PdfViewer")),
-        KeyBinding::new(&format!("{modifier}-0"), ActualSize, Some("PdfViewer")),
-        KeyBinding::new(&format!("{modifier}-c"), Copy, Some("PdfViewer")),
-        KeyBinding::new(&format!("{modifier}-a"), SelectAll, Some("PdfViewer")),
+        KeyBinding::new(shortcut("cmd-+", "ctrl-+"), ZoomIn, Some("PdfViewer")),
+        KeyBinding::new(shortcut("cmd-=", "ctrl-="), ZoomIn, Some("PdfViewer")),
+        KeyBinding::new(shortcut("cmd--", "ctrl--"), ZoomOut, Some("PdfViewer")),
+        KeyBinding::new(shortcut("cmd-0", "ctrl-0"), ActualSize, Some("PdfViewer")),
+        KeyBinding::new(shortcut("cmd-c", "ctrl-c"), Copy, Some("PdfViewer")),
+        KeyBinding::new(shortcut("cmd-a", "ctrl-a"), SelectAll, Some("PdfViewer")),
         KeyBinding::new("escape", ClearSelection, Some("PdfViewer")),
         KeyBinding::new("pagedown", NextPage, Some("PdfViewer")),
         KeyBinding::new("pageup", PreviousPage, Some("PdfViewer")),

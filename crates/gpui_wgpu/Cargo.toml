@@ -22,7 +22,6 @@ test-support = ["gpui/test-support", "dep:image"]
 gpui.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
-collections.workspace = true
 cosmic-text = "0.19.0"
 etagere.workspace = true
 itertools.workspace = true
@@ -33,6 +32,7 @@ profiling.workspace = true
 raw-window-handle.workspace = true
 smallvec.workspace = true
 swash.workspace = true
+ttf-parser = "0.25"
 unicode-bidi.workspace = true
 unicode-segmentation.workspace = true
 gpui_util.workspace = true
@@ -42,12 +42,13 @@ gpui_util.workspace = true
 font-kit = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-wgpu = { workspace = true, features = ["std", "parking_lot", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
+wgpu = { workspace = true, features = ["std", "metal", "gles", "vulkan", "wgsl", "webgpu"] }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 wgpu = { workspace = true, default-features = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
@@ -55,7 +56,8 @@ wgpu = { workspace = true, features = ["webgl"] }
 criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }
 image.workspace = true
-naga = { version = "29.0.4", features = ["wgsl-in"] }
+# Validate shaders with the same Naga version that wgpu uses at runtime.
+naga = { version = "31.0.1", features = ["wgsl-in"] }
 
 [[bench]]
 name = "layout_line"

@@ -14,7 +14,10 @@ use gpui::{
     Action, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext, Subscription, Task,
     TextStyle, WeakEntity, actions, prelude::*,
 };
-use markdown::Markdown;
+use markdown::{
+    Markdown, MarkdownOptions, ParsedMarkdown, filter_non_rendered_matches,
+    parse_non_rendered_source_ranges,
+};
 use multi_buffer::{Anchor, Event as MultiBufferEvent, MultiBufferOffset, MultiBufferSnapshot};
 use project::search::SearchQuery;
 use search::{SearchOption, SearchOptions, SearchSource};
@@ -23,6 +26,7 @@ use theme_settings::ThemeSettings;
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::paths::PathMatcher;
 
+use super::subagent_card::acp_subagent_card;
 use crate::entry_view_state::EntryViewState;
 
 actions!(
@@ -111,6 +115,8 @@ enum SearchTarget {
         entry_ix: usize,
         markdown: Entity<Markdown>,
         source: SharedString,
+        options: MarkdownOptions,
+        parsed: Arc<ParsedMarkdown>,
     },
 }
 
@@ -361,13 +367,21 @@ impl ThreadSearchBar {
                         snapshot,
                     });
                 }
+                // Drawn as the subagent's card, which does not show the message.
+                AgentThreadEntry::SessionMessage(message)
+                    if acp_subagent_card(thread, entry_ix, message, cx).is_some() => {}
                 _ => {
                     for markdown in collect_markdowns(entry_ix, entry, &entry_view_state, cx) {
-                        let source = markdown.read(cx).source().clone();
+                        let document = markdown.read(cx);
+                        let source = document.source().clone();
+                        let options = document.options();
+                        let parsed = document.parsed_markdown_snapshot();
                         targets.push(SearchTarget::Markdown {
                             entry_ix,
                             markdown,
                             source,
+                            options,
+                            parsed,
                         });
                     }
                     if let AgentThreadEntry::ToolCall(tool_call) = entry
@@ -459,8 +473,27 @@ impl ThreadSearchBar {
                                 entry_ix,
                                 markdown,
                                 source,
+                                options,
+                                parsed,
                             } => {
                                 let ranges = query.search_str(&source);
+                                if ranges.is_empty() {
+                                    return None;
+                                }
+
+                                // If the parsed markdown used the same source,
+                                // default to using it in order to filter out
+                                // non-rendered ranges, otherwise we need to
+                                // parse the source again.
+                                let non_rendered_source_ranges = if parsed.source() == &source {
+                                    parsed.non_rendered_source_ranges()
+                                } else {
+                                    parse_non_rendered_source_ranges(&source, options)
+                                };
+                                let ranges = filter_non_rendered_matches(
+                                    ranges,
+                                    &non_rendered_source_ranges,
+                                );
                                 if ranges.is_empty() {
                                     return None;
                                 }
@@ -780,7 +813,7 @@ impl Render for ThreadSearchBar {
         let query_empty = self.query_editor.read(cx).text(cx).is_empty();
         let in_error_state = self.query_error || (!query_empty && !has_matches);
 
-        let mut key_context = KeyContext::new_with_defaults();
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("AcpThreadSearchBar");
 
         let counter_text = self.active_match_text(cx).unwrap_or_default();
@@ -951,6 +984,9 @@ fn collect_markdowns(
     let mut out = Vec::new();
     match entry {
         AgentThreadEntry::UserMessage(_) => {}
+        AgentThreadEntry::SessionMessage(message) => {
+            out.extend(message.content.markdowns().cloned())
+        }
         AgentThreadEntry::AssistantMessage(message) => {
             for (chunk_ix, chunk) in message.chunks.iter().enumerate() {
                 match chunk {
@@ -994,8 +1030,8 @@ fn compaction_markdowns(
 ) -> impl Iterator<Item = Entity<Markdown>> + '_ {
     compaction
         .summary
-        .iter()
-        .filter_map(|content| content.markdown().cloned())
+        .markdowns()
+        .cloned()
         .chain(compaction.error.iter().cloned())
         .filter(move |_| is_expanded)
 }
@@ -1004,42 +1040,42 @@ fn compaction_markdowns(
 mod tests {
     use super::*;
     use acp_thread::{
-        ContentBlock, ContextCompaction, ContextCompactionId, ContextCompactionStatus,
+        ContextCompaction, ContextCompactionId, ContextCompactionStatus, MessageContent,
     };
-    use agent_client_protocol::schema::v1 as acp_v1;
+    use agent_client_protocol::v2::schema as acp_v2;
     use language::LanguageRegistry;
+    use util::paths::PathStyle;
 
     #[gpui::test]
     fn test_compaction_markdowns_include_summary_and_error(cx: &mut App) {
-        let summary = cx.new(|cx| Markdown::new("summary match".into(), None, None, cx));
         let error = cx.new(|cx| Markdown::new("error match".into(), None, None, cx));
         let language_registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
-        let unsupported_block = ContentBlock::new_output(
-            acp_thread::content::from_v1(acp_v1::ContentBlock::Audio(acp_v1::AudioContent::new(
-                "YXVkaW8=",
-                "audio/wav",
-            )))
-            .expect("known v1 audio content"),
+        let mut summary = MessageContent::new(
+            acp_v2::ContentBlock::Text(acp_v2::TextContent::new("summary match")),
             &language_registry,
+            PathStyle::local(),
             cx,
         );
-        let unsupported = unsupported_block
-            .markdown()
-            .expect("audio fallback")
-            .clone();
+        summary.append(
+            acp_v2::ContentBlock::Audio(acp_v2::AudioContent::new("YXVkaW8=", "audio/wav")),
+            &language_registry,
+            PathStyle::local(),
+            cx,
+        );
+        let mut expected_markdowns = summary.markdowns().cloned().collect::<Vec<_>>();
+        assert_eq!(expected_markdowns.len(), 2);
+        expected_markdowns.push(error.clone());
         let compaction = ContextCompaction {
             id: ContextCompactionId("compaction".into()),
             status: ContextCompactionStatus::Failed,
-            summary: vec![
-                ContentBlock::from_markdown(summary.clone()),
-                unsupported_block,
-            ],
-            error: Some(error.clone()),
+            summary,
+            error: Some(error),
+            meta: None,
         };
 
         assert!(compaction_markdowns(&compaction, false).next().is_none());
 
         let markdowns = compaction_markdowns(&compaction, true).collect::<Vec<_>>();
-        assert_eq!(markdowns, vec![summary, unsupported, error]);
+        assert_eq!(markdowns, expected_markdowns);
     }
 }

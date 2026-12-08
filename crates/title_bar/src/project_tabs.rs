@@ -7,7 +7,9 @@ use gpui::{
 use project::DirectoryLister;
 use ui::{Tab, TabBar, TabPosition, Tooltip, prelude::*};
 use util::ResultExt;
-use workspace::{MultiWorkspace, OpenMode, ProjectGroupKey, notifications::NotifyTaskExt};
+use workspace::{
+    MultiWorkspace, OpenMode, OpenPathPromptMode, ProjectGroupKey, notifications::NotifyTaskExt,
+};
 
 #[derive(Clone)]
 struct DraggedProjectTab {
@@ -64,17 +66,18 @@ impl ProjectTabs {
                     workspace.project().clone(),
                     workspace.app_state().fs.clone(),
                 ),
+                OpenPathPromptMode::SelectPath,
                 window,
                 cx,
             )
         });
         cx.spawn_in(window, async move |_, cx| {
-            let Some(paths) = paths.await? else {
+            let Some(selection) = paths.await? else {
                 return anyhow::Ok(());
             };
             multi_workspace
                 .update_in(cx, |multi_workspace, window, cx| {
-                    multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
+                    multi_workspace.open_project(selection.paths, OpenMode::Activate, window, cx)
                 })?
                 .await?;
             Ok(())
